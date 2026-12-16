@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Relay · scheduled messages</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
+<meta name="theme-color" content="#1f3a34">
+<style>
+:root{--bg:#f3f5f2;--card:#fff;--ink:#17231f;--mute:#5e6e68;--line:#d9e0dc;--accent:#1f3a34;--on:#fff;--gm:#c5483b;--tg:#2a7fb8;--vb:#7a4fb5;--ok:#2e7d4f}
+@media(prefers-color-scheme:dark){:root{--bg:#10171a;--card:#182125;--ink:#e6eeea;--mute:#8fa19a;--line:#2a373c;--accent:#9fd3c3;--on:#10171a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Segoe UI",system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+main{max-width:620px;margin:0 auto;padding:16px}
+h1{font:600 1.5rem Georgia,serif;margin:8px 0 2px}
+.sub{color:var(--mute);margin:0 0 16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
+label{display:block;font-size:.85rem;color:var(--mute);margin:10px 0 3px}
+input,select,textarea,button{font:inherit;width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
+textarea{min-height:90px;resize:vertical}
+button{background:var(--accent);color:var(--on);border:0;font-weight:600;cursor:pointer;margin-top:14px}
+button.ghost{background:transparent;color:var(--ink);border:1px solid var(--line);margin-top:8px}
+button.small{width:auto;padding:4px 10px;margin:0;font-weight:500}
+:focus-visible{outline:3px solid var(--tg);outline-offset:2px}
+.msg{border-left:4px solid var(--mute);padding:8px 10px;margin:8px 0;background:var(--bg);border-radius:0 8px 8px 0}
+.msg.gmail{border-color:var(--gm)}.msg.telegram{border-color:var(--tg)}.msg.viber{border-color:var(--vb)}
+.row{display:flex;justify-content:space-between;gap:8px;align-items:center}
+.meta{font-size:.82rem;color:var(--mute)}
+.body{white-space:pre-wrap;margin:4px 0}
+.sent{color:var(--ok)}.failed{color:var(--gm)}
+.hide{display:none}
+.empty{color:var(--mute);text-align:center;padding:12px}
+#toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%);background:var(--accent);color:var(--on);padding:8px 16px;border-radius:20px;opacity:0;transition:opacity .2s;pointer-events:none}
+#toast.on{opacity:1}
+</style>
+</head>
+<body>
+<main>
+<h1>Relay</h1>
+<p class="sub">Schedule Gmail, Telegram and Viber messages in one place.</p>
+
+<section id="authView" class="card hide">
+  <p>Sign in to see your scheduled messages.</p>
+  <button id="signIn">Sign in with Google</button>
+  <p class="meta" id="cfgWarn"></p>
+</section>
+
+<section id="viberView" class="card hide">
+  <strong>Viber message ready to send</strong>
+  <p class="meta" id="vTo"></p>
+  <div class="body" id="vBody"></div>
+  <button id="vCopy">Copy message</button>
+  <button id="vOpen" class="ghost">Open Viber</button>
+  <button id="vDone" class="ghost">Mark as sent</button>
+</section>
+
+<div id="appView" class="hide">
+  <form id="form" class="card">
+    <strong>New scheduled message</strong>
+    <label for="platform">Platform</label>
+    <select id="platform">
+      <option value="telegram">Telegram</option>
+      <option value="gmail">Gmail</option>
+      <option value="viber">Viber (reminder)</option>
+    </select>
+    <label for="to" id="toLabel">Telegram chat ID</label>
+    <input id="to" required autocomplete="off">
+    <div id="subjWrap" class="hide">
+      <label for="subject">Subject</label>
+      <input id="subject">
+    </div>
+    <label for="body">Message</label>
+    <textarea id="body" required maxlength="4000"></textarea>
+    <label for="when">Send at</label>
+    <input id="when" type="datetime-local" required>
+    <button type="submit">Schedule message</button>
+  </form>
+
+  <section class="card">
+    <div class="row"><strong>Queue</strong><button id="signOut" class="small ghost">Sign out</button></div>
+    <div id="list"><p class="empty">Nothing scheduled yet. Add a message above.</p></div>
+  </section>
+</div>
+</main>
+<div id="toast" role="status"></div>
+
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import {getAuth,GoogleAuthProvider,signInWithPopup,onAuthStateChanged,signOut} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import {getFirestore,collection,addDoc,deleteDoc,updateDoc,doc,getDoc,query,orderBy,onSnapshot,Timestamp} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+
+// 1) PASTE YOUR FIREBASE WEB CONFIG HERE (Project settings > Your apps > Web)
+const firebaseConfig = {
+  apiKey: "YOUR_API_KEY",
+  authDomain: "YOUR_PROJECT.firebaseapp.com",
+  projectId: "YOUR_PROJECT",
+  appId: "YOUR_APP_ID"
+};
+
+const $ = id => document.getElementById(id);
+const toast = t => { $("toast").textContent = t; $("toast").classList.add("on"); setTimeout(()=>$("toast").classList.remove("on"),2200); };
+const esc = s => s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(()=>{});
+
+if (firebaseConfig.apiKey === "YOUR_API_KEY") $("cfgWarn").textContent = "Add your Firebase config in index.html first.";
+const app = initializeApp(firebaseConfig), auth = getAuth(app), db = getFirestore(app);
+let uid = null, unsub = null;
+
+$("signIn").onclick = () => signInWithPopup(auth, new GoogleAuthProvider()).catch(e => toast(e.message));
+$("signOut").onclick = () => signOut(auth);
+
+const hints = {telegram:"Telegram chat ID", gmail:"Recipient email", viber:"Viber phone number (e.g. +639171234567)"};
+$("platform").onchange = () => {
+  const p = $("platform").value;
+  $("toLabel").textContent = hints[p];
+  $("subjWrap").classList.toggle("hide", p !== "gmail");
+  $("to").type = p === "gmail" ? "email" : "text";
+};
+
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  const p = $("platform").value;
+  const sendAt = new Date($("when").value);
+  if (sendAt <= new Date()) return toast("Pick a time in the future.");
+  try {
+    await addDoc(collection(db, "users", uid, "messages"), {
+      platform: p, to: $("to").value.trim(), subject: p === "gmail" ? $("subject").value : "",
+      body: $("body").value, sendAt: Timestamp.fromDate(sendAt), status: "pending", createdAt: Timestamp.now()
+    });
+    $("body").value = ""; toast("Scheduled.");
+  } catch (err) { toast(err.message); }
+};
+
+function render(docs) {
+  if (!docs.length) { $("list").innerHTML = '<p class="empty">Nothing scheduled yet. Add a message above.</p>'; return; }
+  $("list").innerHTML = docs.map(d => {
+    const m = d.data(), t = m.sendAt.toDate().toLocaleString([], {dateStyle:"medium", timeStyle:"short"});
+    return `<div class="msg ${m.platform}"><div class="row"><span class="meta">${m.platform} to ${esc(m.to)} · ${t}</span>
+      <span class="meta ${m.status}">${m.status}</span></div>
+      <div class="body">${esc(m.body)}</div>
+      <button class="small ghost" data-del="${d.id}">Delete</button></div>`;
+  }).join("");
+  document.querySelectorAll("[data-del]").forEach(b => b.onclick = () => deleteDoc(doc(db,"users",uid,"messages",b.dataset.del)));
+}
+
+async function showViber(id) {
+  const ref = doc(db, "users", uid, "messages", id), snap = await getDoc(ref);
+  if (!snap.exists()) return toast("Message not found.");
+  const m = snap.data();
+  $("viberView").classList.remove("hide");
+  $("vTo").textContent = "To: " + m.to;
+  $("vBody").textContent = m.body;
+  $("vCopy").onclick = () => navigator.clipboard.writeText(m.body).then(() => toast("Copied."));
+  $("vOpen").onclick = async () => {
+    await navigator.clipboard.writeText(m.body).catch(()=>{});
+    const num = m.to.replace(/[^\d+]/g, "");
+    location.href = num ? "viber://chat?number=" + encodeURIComponent(num) : "viber://forward?text=" + encodeURIComponent(m.body);
+  };
+  $("vDone").onclick = async () => { await updateDoc(ref, {status:"sent"}); $("viberView").classList.add("hide"); history.replaceState(null,"",location.pathname); toast("Marked as sent."); };
+}
+
+onAuthStateChanged(auth, user => {
+  if (unsub) unsub();
+  uid = user ? user.uid : null;
+  $("authView").classList.toggle("hide", !!user);
+  $("appView").classList.toggle("hide", !user);
+  if (!user) return;
+  $("when").value = new Date(Date.now() - new Date().getTimezoneOffset()*60000 + 3600000).toISOString().slice(0,16);
+  unsub = onSnapshot(query(collection(db,"users",uid,"messages"), orderBy("sendAt","desc")), s => render(s.docs));
+  const h = location.hash.match(/^#m=(\w+)$/);
+  if (h) showViber(h[1]);
+});
+</script>
+</body>
+</html>
